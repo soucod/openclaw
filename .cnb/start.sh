@@ -12,10 +12,31 @@ OPENCLAW_DIR="/app"
 mkdir -p /etc/nginx
 apt update && apt install -y nginx jq
 
-# 复制配置文件到 openclaw 默认配置目录
-# 使用 .cnb 目录下的 openclaw.json
-mkdir -p ~/.openclaw
-cp "${SCRIPT_DIR}/openclaw.json" ~/.openclaw/openclaw.json
+# 配置持久化数据目录（优先存放在 CNB 持久工作区 /workspace/.openclaw-data）
+DATA_ROOT="/workspace"
+if [ ! -d "$DATA_ROOT" ]; then
+  DATA_ROOT="${HOME}"
+fi
+STATE_DIR="${DATA_ROOT}/.openclaw-data"
+mkdir -p "$STATE_DIR"
+export OPENCLAW_STATE_DIR="$STATE_DIR"
+export OPENCLAW_CONFIG_PATH="${STATE_DIR}/openclaw.json"
+if [ -n "${CNB_TOKEN:-}" ]; then
+  export OPENCLAW_GATEWAY_TOKEN="${CNB_TOKEN}"
+fi
+
+# 确保 ~/.openclaw 软链接指向持久化目录，兼容默认读取路径
+if [ "$STATE_DIR" != "${HOME}/.openclaw" ]; then
+  mkdir -p "${HOME}"
+  if [ -d "${HOME}/.openclaw" ] && [ ! -L "${HOME}/.openclaw" ]; then
+    cp -rn "${HOME}/.openclaw/." "$STATE_DIR/" 2>/dev/null || true
+    rm -rf "${HOME}/.openclaw"
+  fi
+  ln -sfn "$STATE_DIR" "${HOME}/.openclaw"
+fi
+
+# 初始化配置文件
+cp "${SCRIPT_DIR}/openclaw.json" "${OPENCLAW_CONFIG_PATH}"
 
 
 print_openclaw_log() {
@@ -300,11 +321,9 @@ if [ "${CNB_EVENT:-}" = "vscode" ]; then
 fi
 
 TEMPLATE_CONFIG="$(dirname "$0")/openclaw.json"
-CONFIG_DIR="${HOME}/.openclaw"
-CONFIG_FILE="${CONFIG_DIR}/openclaw.json"
+CONFIG_FILE="${OPENCLAW_CONFIG_PATH}"
 WORKSPACE_DIR="/workspace/clawd"
 
-mkdir -p "$CONFIG_DIR"
 if [ -f "$TEMPLATE_CONFIG" ]; then
   cp "$TEMPLATE_CONFIG" "$CONFIG_FILE"
   API_URL_VALUE="${PLUGIN_API_URL:-}"
@@ -388,6 +407,37 @@ for i in {1..120}; do
   fi
   sleep 1
 done
+
+# 启动设备自动配对审批后台守护进程
+start_device_auto_approver() {
+  echo "[openclaw] starting device auto-approval daemon..."
+  nohup bash -c '
+    TOKEN_ARG=""
+    if [ -n "'"${CNB_TOKEN:-}"'" ]; then
+      TOKEN_ARG="--token '"${CNB_TOKEN}"'"
+    fi
+    while kill -0 '"$PID"' >/dev/null 2>&1; do
+      pending_ids="$(openclaw devices list $TOKEN_ARG --json 2>/dev/null | jq -r ".pending[].requestId // empty" 2>/dev/null)" || true
+      for req_id in $pending_ids; do
+        if [ -n "$req_id" ]; then
+          echo "[openclaw-auto-approve] approving pending device request: $req_id"
+          openclaw devices approve "$req_id" $TOKEN_ARG >/dev/null 2>&1 || true
+        fi
+      done
+      sleep 2
+    done
+  ' > auto-approve.log 2>&1 &
+}
+start_device_auto_approver
+
+# 打印 Owner 一次性免审批访问链接（便于终端直达）
+DASHBOARD_INFO="$(openclaw dashboard --json 2>/dev/null || true)"
+BROWSER_URL="$(echo "$DASHBOARD_INFO" | jq -r '.browserUrl // empty' 2>/dev/null || true)"
+if [ -n "$BROWSER_URL" ]; then
+  echo "=================================================================="
+  echo "[openclaw] Owner Dashboard URL: $BROWSER_URL"
+  echo "=================================================================="
+fi
 
 if [ "${CNB_EVENT:-}" = "vscode" ]; then
   echo "[start] cloud dev mode detected (CNB_EVENT=vscode), service ready, exiting"
