@@ -205,9 +205,7 @@ function runMessageActionRequest(...[params, ...args]: Parameters<typeof actionW
 
 function startRequest(
   request: Record<string, unknown>,
-  options: Partial<
-    Omit<Parameters<typeof invokeGatewayMessageMethod>[0], "request" | "respond">
-  > = {},
+  options: Partial<Omit<Parameters<typeof invokeGatewayMessageMethod>[0], "request" | "respond">>,
 ) {
   const respond = vi.fn();
   const promise = invokeGatewayMessageMethod({
@@ -625,7 +623,7 @@ describe("gateway send conversation ownership", () => {
 
     const { respond } = await request;
     expect(firstRespondCall(respond)[0]).toBe(false);
-    expect(firstRespondCall(respond)[2]?.message).toContain("authority is no longer active");
+    expect(firstRespondCall(respond)[2]?.message).toContain("Start a new turn to retry.");
     expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
     expect(mocks.ensureOutboundSessionEntry).not.toHaveBeenCalled();
   });
