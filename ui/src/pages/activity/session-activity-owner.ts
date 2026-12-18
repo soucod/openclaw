@@ -8,6 +8,7 @@ import { activityPersonFromPath, activityPersonLocation } from "../../app-route-
 import { formatUiError } from "../../lib/format-error.ts";
 import type { PresenceViewer } from "../../lib/presence-users.ts";
 import { listen } from "../../lib/reactive/listener.ts";
+import { isSessionWorking } from "../../lib/session-run-state.ts";
 import { createSessionEventRefreshCoordinator } from "../../lib/sessions/event-refresh-coordinator.ts";
 import { parseAgentSessionKey } from "../../lib/sessions/session-key.ts";
 import { requestSessionListParams } from "../../lib/sessions/session-requests.ts";
@@ -19,6 +20,7 @@ import {
   activityRowIdentity,
   reconcileSessionActivityRead,
   withActiveSessions,
+  withMissingActiveSessions,
   sessionActivityLocation,
   timeFilterDays,
   type SessionActivityFilters,
@@ -29,6 +31,23 @@ const SUMMARY_BATCH_SIZE = 20;
 
 function summaryRowKey(row: Pick<GatewaySessionRow, "key" | "agentId">): string {
   return JSON.stringify([row.agentId ?? parseAgentSessionKey(row.key)?.agentId, row.key]);
+}
+
+function eventNamesProfile(session: unknown, profileId: string | undefined): boolean {
+  const row = asNullableRecord(session);
+  if (!row || !profileId) {
+    return false;
+  }
+  const matches = (actor: unknown) => {
+    const identity = asNullableRecord(asNullableRecord(actor)?.identity);
+    return identity?.type === "profile" && identity.id === profileId;
+  };
+  return (
+    matches(row.createdActor) ||
+    matches(asNullableRecord(row.owner)?.actor) ||
+    (Array.isArray(row.participants) && row.participants.some(matches)) ||
+    (Array.isArray(row.expandedParticipants) && row.expandedParticipants.some(matches))
+  );
 }
 
 function summaryRevision(row: GatewaySessionRow): string {
@@ -321,7 +340,8 @@ export function createSessionActivity(notify: () => void) {
 
   function invalidate(payload?: unknown): void {
     if (connected && currentClient && currentFilters) {
-      const reason = asNullableRecord(payload)?.reason;
+      const event = asNullableRecord(payload);
+      const reason = event?.reason;
       if (reason === "sharing" || reason === "profile-identity") {
         void load(currentClient, currentFilters, "authority");
         return;
@@ -330,6 +350,18 @@ export function createSessionActivity(notify: () => void) {
         return;
       }
       const change = readSessionActivityChange(payload);
+      const key = change?.key ?? event?.sessionKey;
+      if (
+        reason === "patch" &&
+        currentFilters.personId &&
+        currentResult &&
+        typeof key === "string" &&
+        !currentResult.sessions.some((row) => row.key === key) &&
+        !eventNamesProfile(event?.session, resolvedPersonId)
+      ) {
+        eventRefresh.scheduleFallback();
+        return;
+      }
       if (change) {
         const next =
           currentResult && !currentFilters.personId && !currentFilters.query
@@ -361,12 +393,19 @@ export function createSessionActivity(notify: () => void) {
     runningLimit = active.hasMore
       ? { total: active.totalCount ?? active.sessions.length }
       : undefined;
-    const kept = currentResult.sessions.filter((row) => !unconfirmed.has(activityRowIdentity(row)));
+    const kept = unconfirmed.size
+      ? currentResult.sessions.filter((row) => !unconfirmed.has(activityRowIdentity(row)))
+      : currentResult.sessions;
     const merged = withActiveSessions({ ...currentResult, sessions: kept }, active);
-    const held = new Set(kept.map(activityRowIdentity));
-    runningExtras = new Set(
-      merged.sessions.map(activityRowIdentity).filter((identity) => !held.has(identity)),
-    );
+    if (merged.sessions === kept) {
+      runningExtras = new Set();
+    } else {
+      // withActiveSessions preserves row references until reconciliation.
+      const held = new Set(kept);
+      runningExtras = new Set(
+        merged.sessions.filter((row) => !held.has(row)).map(activityRowIdentity),
+      );
+    }
     currentResult = reconcileSessionActivityRead(merged, currentResult, historyRows, revision);
   }
 
@@ -456,9 +495,11 @@ export function createSessionActivity(notify: () => void) {
       includeGlobal: true,
       includeUnknown: true,
       includeDerivedTitles: true,
+      includeLastMessage: true,
       limit: 100,
       includePeople: true,
       excludeSubagents: true,
+      excludeCron: true,
       excludeSystem: true,
       includeActivitySummary: true,
       sortBy: "activity",
@@ -557,21 +598,25 @@ export function createSessionActivity(notify: () => void) {
         resolvedPersonId = result.involvingProfileId;
         historySettled = true;
         runningOnly = false;
-        const listed = new Set(result.sessions.map(activityRowIdentity));
+        let listed: Set<string> | undefined;
         // Accepted running rows outside the period stay until Running confirms they ended,
         // through a reconnect too; a sharing or identity change starts over.
         const carried =
           sameQuery && reason !== "authority"
-            ? (currentResult?.sessions ?? []).filter(
-                (row) => row.hasActiveRun === true && !listed.has(activityRowIdentity(row)),
-              )
+            ? (currentResult?.sessions ?? []).filter((row) => {
+                if (!isSessionWorking(row)) {
+                  return false;
+                }
+                listed ??= new Set(result.sessions.map(activityRowIdentity));
+                return !listed.has(activityRowIdentity(row));
+              })
             : [];
         if (reason !== "refresh") {
           runningLimit = undefined;
         }
         runningExtras = new Set(carried.map(activityRowIdentity));
         currentResult = reconcileSessionActivityRead(
-          withActiveSessions(result, { ...result, sessions: carried }),
+          withMissingActiveSessions(result, carried),
           currentResult,
           historyRows,
           readRevision,
@@ -623,7 +668,7 @@ export function createSessionActivity(notify: () => void) {
               return;
             }
             activeSettled = active;
-            const running = active.sessions.filter((row) => row.hasActiveRun === true);
+            const running = active.sessions.filter(isSessionWorking);
             if (historySettled || currentResult) {
               adoptActive(active, new Set(runningExtras), readRevision);
             } else if (running.length > 0 && !filters.personId) {

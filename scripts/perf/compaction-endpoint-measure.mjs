@@ -4,6 +4,7 @@ import { loadavg } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { startCollectedHeapSampling, sumSampledHeapBytes } from "../lib/heap-sampling.ts";
 
 const { values } = parseArgs({
   options: {
@@ -104,12 +105,7 @@ requests = requestBytes = 0;
 global.gc();
 const inspector = new Session();
 if (values.mode === "allocation") {
-  inspector.connect();
-  await inspector.post("HeapProfiler.startSampling", {
-    samplingInterval: 32768,
-    includeObjectsCollectedByMajorGC: true,
-    includeObjectsCollectedByMinorGC: true,
-  });
+  await startCollectedHeapSampling(inspector, 32768);
 }
 const hostLoad = loadavg();
 const cpuStart = process.threadCpuUsage();
@@ -123,9 +119,7 @@ const cpu = process.threadCpuUsage(cpuStart);
 let allocatedBytes;
 if (values.mode === "allocation") {
   const { profile } = await inspector.post("HeapProfiler.stopSampling");
-  const bytes = (node) =>
-    node.selfSize + node.children.reduce((sum, child) => sum + bytes(child), 0);
-  allocatedBytes = bytes(profile.head);
+  allocatedBytes = sumSampledHeapBytes(profile.head);
   inspector.disconnect();
 }
 samples.sort((a, b) => a - b);
